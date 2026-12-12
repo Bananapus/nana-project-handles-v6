@@ -7,14 +7,29 @@ import {ENS} from "@ensdomains/ens-contracts/contracts/registry/ENS.sol";
 import {ITextResolver} from "@ensdomains/ens-contracts/contracts/resolvers/profiles/ITextResolver.sol";
 
 import {JBProjectHandles} from "../src/JBProjectHandles.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+import {
+    MockUniversalResolver,
+    PaddedUniversalResolver,
+    PassthroughUniversalResolver,
+    RawUniversalResolver
+} from "./mock/MockUniversalResolver.sol";
 
 ENS constant ENS_REGISTRY = ENS(0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e);
 
 contract MalformedResolverHarness is JBProjectHandles {
-    constructor() JBProjectHandles(address(0)) {}
+    constructor() JBProjectHandles(address(0), address(this), IUniversalResolver(address(0))) {}
+
+    PassthroughUniversalResolver internal immutable _PASSTHROUGH = new PassthroughUniversalResolver();
+
+    function textRecordVia(address universalResolver) external view returns (string memory) {
+        return _textRecordOf({resolver: universalResolver, dnsName: hex"00", hashedName: bytes32(0)});
+    }
 
     function textRecordOf(address textResolver, bytes32 hashedName) external view returns (string memory) {
-        return _textRecordOf({textResolver: textResolver, hashedName: hashedName});
+        return _textRecordOf({
+            resolver: address(_PASSTHROUGH), dnsName: abi.encodePacked(textResolver), hashedName: hashedName
+        });
     }
 }
 
@@ -28,7 +43,8 @@ contract MalformedResolverTest is Test {
     function setUp() public {
         vm.etch(address(ENS_REGISTRY), "0x69");
         vm.etch(resolver, "0x69");
-        handles = new JBProjectHandles(address(0));
+        handles =
+            new JBProjectHandles(address(0), address(this), IUniversalResolver(address(new MockUniversalResolver())));
         harness = new MalformedResolverHarness();
     }
 
@@ -117,5 +133,54 @@ contract MalformedResolverTest is Test {
             data: abi.encodeWithSelector(ITextResolver.text.selector, hashedName, harness.TEXT_KEY()),
             returnData: returnData
         });
+    }
+
+    /// @notice Each Universal Resolver return guard rejects on its own; the control shape passes.
+    function test_textRecordOf_eachUniversalResolverGuardRejectsAlone() public {
+        // Control: bytes offset 64, bytes length 96, string offset 32, string length 3, "1:1".
+        assertEq(_via(abi.encode(uint256(64), address(0), uint256(96), uint256(32), uint256(3), bytes32("1:1"))), "1:1");
+
+        // Outer bytes offset other than 64.
+        assertEq(
+            _via(abi.encode(uint256(96), address(0), uint256(96), uint256(32), uint256(3), bytes32("1:1"), bytes32(0))),
+            ""
+        );
+
+        // Inner string offset other than 32.
+        assertEq(_via(abi.encode(uint256(64), address(0), uint256(96), uint256(64), uint256(3), bytes32("1:1"))), "");
+
+        // A string length near 2^256 must not wrap the bounds checks.
+        assertEq(_via(abi.encode(uint256(64), address(0), uint256(96), uint256(32), type(uint256).max, bytes32(0))), "");
+
+        // A bytes length too short to hold the string, while the response itself is long enough.
+        assertEq(_via(abi.encode(uint256(64), address(0), uint256(66), uint256(32), uint256(3), bytes32("1:1"))), "");
+
+        // A response truncated inside the string data.
+        assertEq(
+            _via(abi.encodePacked(uint256(64), uint256(0), uint256(96), uint256(32), uint256(3), bytes2("1:"))), ""
+        );
+
+        // A string longer than the 256-byte cap.
+        assertEq(
+            _via(abi.encode(uint256(64), address(0), uint256(64 + 257), uint256(32), uint256(257), new bytes(288))), ""
+        );
+    }
+
+    /// @notice A large response that fits inside the stipend reaches the parser, and only the capped prefix is
+    /// copied. Producing ~256 KB costs the resolver ~150k gas; copying it into this frame would cost about as much
+    /// again and break the ceiling.
+    function test_textRecordOf_largeResponseCopiesOnlyCappedPrefix() public {
+        address padded = address(new PaddedUniversalResolver(8000));
+
+        uint256 gasBefore = gasleft();
+        string memory record = harness.textRecordVia(padded);
+        uint256 gasUsed = gasBefore - gasleft();
+
+        assertEq(record, "1:1");
+        assertLt(gasUsed, 250_000, "handleOf copied the whole response");
+    }
+
+    function _via(bytes memory response) internal returns (string memory) {
+        return harness.textRecordVia(address(new RawUniversalResolver(response)));
     }
 }

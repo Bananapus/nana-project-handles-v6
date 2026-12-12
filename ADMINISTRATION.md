@@ -5,17 +5,17 @@
 | Item | Details |
 | --- | --- |
 | Scope | Permissionless project-handle publication keyed by caller identity |
-| Control posture | Fully permissionless and adminless |
-| Highest-risk actions | Offchain clients trusting the wrong setter or stale handle-resolution policy |
-| Recovery posture | Fix the client trust model or deploy replacement code; there is no owner recovery path |
+| Control posture | Permissionless writes; one owner power: which ENS Universal Resolver `handleOf` reads through |
+| Highest-risk actions | Offchain clients trusting the wrong setter or stale handle-resolution policy; the owner pointing reads at a wrong resolver |
+| Recovery posture | Fix the client trust model; the owner can repoint the ENS Universal Resolver when ENS ships a new one |
 
 ## Purpose
 
-`nana-project-handles-v6` has no privileged admin surface. The real control question is how clients choose which `setter` address they trust when resolving a handle.
+`nana-project-handles-v6` has one privileged function, `setEnsResolver`, so handle reads can follow ENS when it deploys a new Universal Resolver (as ENSv2 did on mainnet in October 2026, which left migrated names without a resolver in the ENSv1 registry). Apart from that, the real control question is how clients choose which `setter` address they trust when resolving a handle.
 
 ## Control model
 
-- No owner
+- An `Ownable` owner, set at deploy to the deployment Safe, with one power: `setEnsResolver`
 - No governance
 - No pause
 - No upgrade
@@ -25,12 +25,15 @@
 
 | Role | How Assigned | Scope | Notes |
 | --- | --- | --- | --- |
+| Owner | Constructor, `Ownable` transfer | Global | Can repoint the ENS Universal Resolver |
 | Anyone | No assignment | Global | Can set ENS name parts for themselves as setter |
 | Client integrator | Offchain choice | Per UI or indexer | Decides which setter to treat as authoritative |
 
 ## Privileged surfaces
 
-There are no privileged functions.
+| Function | Who | Effect |
+| --- | --- | --- |
+| `setEnsResolver(resolver)` | Owner | Changes the ENS Universal Resolver every `handleOf` read goes through. A wrong or empty address makes handles read as unverified or, if malicious, lets it vouch for any text record. It cannot touch stored name parts. |
 
 Relevant permissionless functions are:
 
@@ -56,12 +59,12 @@ Relevant permissionless functions are:
 
 ## Recovery
 
-- There is no owner recovery surface.
+- If ENS replaces its Universal Resolver, the owner calls `setEnsResolver` with the new address.
 - If a client trusted the wrong setter, fix the client or indexer logic.
 
 ## Admin boundaries
 
-- Nobody can curate, delete, or seize records.
+- Nobody can curate, delete, or seize records. The owner only chooses where text records are read from.
 - Nobody can verify project ownership onchain through this repo; clients decide which setter matters.
 
 ## Source map

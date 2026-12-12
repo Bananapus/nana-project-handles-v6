@@ -4,79 +4,109 @@ pragma solidity 0.8.28;
 // forge-lint: disable-next-line(unaliased-plain-import)
 import "forge-std/Test.sol";
 
-import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+import {ENS} from "@ensdomains/ens-contracts/contracts/registry/ENS.sol";
+import {IExtendedResolver} from "@ensdomains/ens-contracts/contracts/resolvers/profiles/IExtendedResolver.sol";
+import {ITextResolver} from "@ensdomains/ens-contracts/contracts/resolvers/profiles/ITextResolver.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
 
 import {JBProjectHandles} from "../../src/JBProjectHandles.sol";
 
-/// @notice Live-ENS fork tests. The rest of the suite uses `vm.etch + vm.mockCall` against the registry address,
-/// which means the `_textRecordOf` low-level call path has never been exercised against real ENS bytecode. This
-/// file pins the integration with the live mainnet registry and a real public resolver.
+/// @notice Live-ENS fork tests against the ENSv2 Universal Resolver, after ENSv2 activated on mainnet. Only the leaf
+/// resolver's `text` answer is mocked (no real name carries a `juicebox` record); the Universal Resolver, the ENSv2
+/// registries and the ENSv1 fallback all run as deployed.
 contract ENSMainnetFork is Test {
+    ENS internal constant ENS_V1_REGISTRY = ENS(0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e);
+    IUniversalResolver internal constant UNIVERSAL_RESOLVER =
+        IUniversalResolver(0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe);
+
     JBProjectHandles internal handles;
 
     function setUp() public {
-        vm.createSelectFork("ethereum", 21_700_000);
-        handles = new JBProjectHandles(address(0)); // no trusted forwarder
+        vm.createSelectFork("ethereum", 26_610_000);
+        handles =
+            new JBProjectHandles({trustedForwarder: address(0), owner: address(this), resolver: UNIVERSAL_RESOLVER});
     }
 
-    /// @notice Round-trip against the live ENS registry: set parts pointing at `juicebox.eth` (or whichever name
-    /// exists at this block), then have a setter publish the matching `juicebox` text record. The point is to
-    /// exercise the real `_textRecordOf` ABI-decoding path against a real resolver's output, not just confirm
-    /// the test vectors against a mock.
-    /// @dev We don't assert handle equality here — at the pinned block we may or may not have a real `.eth` name
-    /// with our `chainId:projectId` text record. Instead we lock the behavior that calling `handleOf` against a
-    /// real registry doesn't revert and returns either the empty string or a valid handle.
-    function testFork_handleOf_realRegistry_doesNotRevert() public {
-        // Set name parts pointing at `juicebox.eth` for chain 1 / project 1 / this contract as setter.
-        string[] memory parts = new string[](1);
-        parts[0] = "juicebox";
+    /// @notice A name migrated to ENSv2 has no resolver in the ENSv1 registry, which is why reading through the
+    /// registry broke. Through the Universal Resolver it verifies.
+    function testFork_handleOf_migratedEnsV2Name_verifies() public {
+        bytes32 node = _setPartsAndNode("nick");
+        assertEq(ENS_V1_REGISTRY.resolver(node), address(0), "nick.eth should be ENSv2-only at this block");
+
+        // ENSv2 resolvers answer through ENSIP-10 `resolve(name, data)`.
+        vm.mockCall({
+            callee: 0xF4f1007EA430848F2fAd60e405A54Fc100fEc341,
+            data: abi.encodeCall(
+                IExtendedResolver.resolve,
+                (abi.encodePacked(uint8(4), "nick", uint8(3), "eth", uint8(0)), _textCall(node))
+            ),
+            returnData: abi.encode(abi.encode("1:1"))
+        });
+        assertEq(handles.handleOf(1, 1, address(this)), "nick");
+    }
+
+    /// @notice A name still on ENSv1 keeps verifying through the Universal Resolver's ENSv1 fallback.
+    function testFork_handleOf_ensV1Name_verifies() public {
+        bytes32 node = _setPartsAndNode("jbx");
+        address resolver = ENS_V1_REGISTRY.resolver(node);
+        assertTrue(resolver != address(0), "jbx.eth should still have an ENSv1 resolver");
+
+        _mockText({resolver: resolver, node: node, record: "1:1"});
+        assertEq(handles.handleOf(1, 1, address(this)), "jbx");
+    }
+
+    /// @notice A multi-label name exercises the DNS encoding of every label against the live Universal Resolver.
+    function testFork_handleOf_subname_verifies() public {
+        string[] memory parts = new string[](2);
+        parts[0] = "ens";
+        parts[1] = "app";
         handles.setEnsNamePartsFor(1, 1, parts);
 
-        // Call `handleOf` against the live registry. Even if the text record doesn't point back, the call
-        // must complete without reverting.
-        string memory handle = handles.handleOf(1, 1, address(this));
-        // Either empty (no matching text record) or the formatted handle. Both are valid outcomes for a real
-        // ENS name that the test setter doesn't control.
-        assertTrue(
-            bytes(handle).length == 0 || keccak256(bytes(handle)) == keccak256(bytes("juicebox")),
-            "handleOf must complete cleanly against live ENS"
+        bytes32 node = keccak256(
+            abi.encodePacked(
+                keccak256(
+                    abi.encodePacked(keccak256(abi.encodePacked(bytes32(0), keccak256("eth"))), keccak256("ens"))
+                ),
+                keccak256("app")
+            )
         );
+        address resolver = ENS_V1_REGISTRY.resolver(node);
+        assertTrue(resolver != address(0), "app.ens.eth should have an ENSv1 resolver");
+
+        _mockText({resolver: resolver, node: node, record: "1:1"});
+        assertEq(handles.handleOf(1, 1, address(this)), "app.ens");
     }
 
-    /// @notice A handle that points at a non-existent ENS name returns empty without reverting.
+    /// @notice A real name without a matching `juicebox` record reads as unverified.
+    function testFork_handleOf_realNameWithoutRecord_returnsEmpty() public {
+        _setPartsAndNode("juicebox");
+        assertEq(handles.handleOf(1, 1, address(this)), "");
+    }
+
+    /// @notice A name that does not exist soft-fails to empty when the Universal Resolver reverts.
     function testFork_handleOf_unregisteredName_returnsEmpty() public {
         string[] memory parts = new string[](2);
         parts[0] = "juicebox-handle-test";
         parts[1] = "definitely-not-registered-test";
         handles.setEnsNamePartsFor(1, 1, parts);
 
-        string memory handle = handles.handleOf(1, 1, address(this));
-        assertEq(bytes(handle).length, 0, "unregistered name returns empty");
+        assertEq(handles.handleOf(1, 1, address(this)), "");
     }
 
-    /// @notice The contract gracefully soft-fails for a name with no resolver set in the live registry.
-    function testFork_handleOf_nameWithoutResolver_returnsEmpty() public {
-        // `.eth` itself has no text resolver — querying it should soft-fail to empty, not revert.
+    function _setPartsAndNode(string memory label) internal returns (bytes32 node) {
         string[] memory parts = new string[](1);
-        parts[0] = "eth-but-this-shouldnt-match";
-        // We can't actually set parts == "eth" because the contract rejects "eth" (ambiguous handle).
-        // Instead we use a name that resolves to an existing name without a `juicebox` text record.
+        parts[0] = label;
         handles.setEnsNamePartsFor(1, 1, parts);
-
-        string memory handle = handles.handleOf(1, 1, address(this));
-        assertEq(bytes(handle).length, 0, "no resolver / no text record -> empty");
+        node = keccak256(
+            abi.encodePacked(keccak256(abi.encodePacked(bytes32(0), keccak256("eth"))), keccak256(bytes(label)))
+        );
     }
 
-    /// @notice Multi-level handle (3 labels) round-trips through the live namehash machinery.
-    function testFork_handleOf_threeLevelName_doesNotRevert() public {
-        string[] memory parts = new string[](3);
-        parts[0] = "juicebox";
-        parts[1] = "v6";
-        parts[2] = "test";
-        handles.setEnsNamePartsFor(1, 1, parts);
+    function _mockText(address resolver, bytes32 node, string memory record) internal {
+        vm.mockCall({callee: resolver, data: _textCall(node), returnData: abi.encode(record)});
+    }
 
-        // Just confirm the call doesn't revert against the real registry. The deeper namehash machinery is
-        // covered by mock tests; this proves the live registry doesn't trip on multi-level lookups.
-        handles.handleOf(1, 1, address(this));
+    function _textCall(bytes32 node) internal pure returns (bytes memory) {
+        return abi.encodeCall(ITextResolver.text, (node, "juicebox"));
     }
 }

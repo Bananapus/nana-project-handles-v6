@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {ENS} from "@ensdomains/ens-contracts/contracts/registry/ENS.sol";
 import {ITextResolver} from "@ensdomains/ens-contracts/contracts/resolvers/profiles/ITextResolver.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
+import {Context} from "@openzeppelin/contracts/utils/Context.sol";
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
 import {IJBProjectHandles} from "./interfaces/IJBProjectHandles.sol";
@@ -12,10 +14,12 @@ import {IJBProjectHandles} from "./interfaces/IJBProjectHandles.sol";
 /// Verification is bidirectional: the caller sets ENS name parts here, and the ENS name must have a text record
 /// (key: "juicebox") containing "chainId:projectId" pointing back. If both directions match, clients treat the ENS
 /// name as the project's verified handle.
+/// @dev Text records are read through an ENS Universal Resolver, which handles ENSv1, ENSv2 and ENSIP-10 wildcard
+/// names in one call. The owner can point the contract at a new Universal Resolver when ENS ships one.
 /// @dev Name parts are stored in reverse order — ["jbx", "dao", "foo"] represents foo.dao.jbx.eth. Input is
 /// validated against ASCII control characters, DEL, and dots. Unicode normalization (ENSIP-15) and any Unicode
 /// formatting-character filtering are the caller's and client's responsibility, not this contract's.
-contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
+contract JBProjectHandles is IJBProjectHandles, ERC2771Context, Ownable {
     //*********************************************************************//
     // --------------------------- custom errors ------------------------- //
     //*********************************************************************//
@@ -42,10 +46,6 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
     // ------------------------- public constants ------------------------ //
     //*********************************************************************//
 
-    /// @notice The ENS registry contract address.
-    /// @dev Same on Ethereum mainnet and most of its testnets.
-    ENS public constant override ENS_REGISTRY = ENS(0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e);
-
     /// @notice The key of the ENS text record which points back to a project.
     string public constant override TEXT_KEY = "juicebox";
 
@@ -61,11 +61,20 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
     /// name-owner-controlled resolver gas griefing.
     uint256 internal constant _MAX_TEXT_RECORD_LENGTH = 256;
 
-    /// @notice Gas stipend forwarded to a name-owner-controlled resolver when reading a handle text record.
-    /// @dev A standard ENS `text(node, key)` read costs a few thousand gas; this leaves generous headroom for
-    /// proxy/upgradeable resolvers while preventing a hostile resolver from burning the whole read's gas budget.
-    /// Combined with the bounded return-data copy, a hostile resolver can only ever soft-fail the lookup to `""`.
-    uint256 internal constant _RESOLVER_GAS_LIMIT = 100_000;
+    /// @notice Gas stipend forwarded to the Universal Resolver when reading a handle text record.
+    /// @dev A mainnet Universal Resolver `text` read costs roughly 110k gas, including the name-owner-controlled
+    /// resolver it reaches. The stipend leaves headroom while preventing a hostile resolver from burning the whole
+    /// read's gas budget. Combined with the bounded return-data copy, a hostile resolver can only ever soft-fail the
+    /// lookup to `""`.
+    uint256 internal constant _RESOLVER_GAS_LIMIT = 300_000;
+
+    //*********************************************************************//
+    // --------------------- public stored properties -------------------- //
+    //*********************************************************************//
+
+    /// @notice The ENS Universal Resolver used to read handle text records.
+    /// @dev The zero address (or any address without code) makes every handle read as unverified.
+    IUniversalResolver public override ensResolver;
 
     //*********************************************************************//
     // --------------------- private stored properties ------------------- //
@@ -84,11 +93,31 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
     //*********************************************************************//
 
     /// @param trustedForwarder The trusted forwarder for the ERC2771Context.
-    constructor(address trustedForwarder) ERC2771Context(trustedForwarder) {}
+    /// @param owner The address that can update the ENS Universal Resolver.
+    /// @param resolver The ENS Universal Resolver to read handle text records through.
+    constructor(
+        address trustedForwarder,
+        address owner,
+        IUniversalResolver resolver
+    )
+        ERC2771Context(trustedForwarder)
+        Ownable(owner)
+    {
+        ensResolver = resolver;
+        emit SetEnsResolver({resolver: resolver, caller: _msgSender()});
+    }
 
     //*********************************************************************//
     // ----------------------- external transactions --------------------- //
     //*********************************************************************//
+
+    /// @notice Point the contract at a different ENS Universal Resolver, for when ENS deploys a new one.
+    /// @dev Only the owner can call this.
+    /// @param resolver The ENS Universal Resolver to read handle text records through.
+    function setEnsResolver(IUniversalResolver resolver) external override onlyOwner {
+        ensResolver = resolver;
+        emit SetEnsResolver({resolver: resolver, caller: _msgSender()});
+    }
 
     /// @notice Point from a Juicebox project to an ENS node.
     /// @dev The `parts` ["jbx", "dao", "foo"] represents foo.dao.jbx.eth.
@@ -184,21 +213,18 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
         // Return an empty string if not found.
         if (ensNameParts.length == 0) return "";
 
-        // Compute the hash of the handle.
-        bytes32 hashedName = _namehash(ensNameParts);
+        // If the Universal Resolver has no code (unset, or a chain without ENS), return empty instead of reverting.
+        address resolver = address(ensResolver);
+        if (resolver.code.length == 0) return "";
 
-        // If the ENS registry has no code (chain without ENS), return empty string instead of reverting.
-        if (address(ENS_REGISTRY).code.length == 0) return "";
+        // DNS-encode the name. A label longer than 255 bytes cannot be an ENS name.
+        bytes memory dnsName = _dnsEncode(ensNameParts);
+        if (dnsName.length == 0) return "";
 
-        // Get the resolver for this handle from the trusted ENS registry.
-        address textResolver = ENS_REGISTRY.resolver(hashedName);
-
-        // If the handle is not a registered ENS, return empty string.
-        if (textResolver == address(0)) return "";
-
-        // Find the text record that the ENS name is mapped to. Resolvers are name-owner controlled, so use a low-level
-        // call to soft-fail malformed return data the same way as a reverting resolver.
-        string memory textRecord = _textRecordOf({textResolver: textResolver, hashedName: hashedName});
+        // Find the text record that the ENS name is mapped to. The answer comes from a name-owner-controlled resolver,
+        // so use a low-level call to soft-fail malformed return data the same way as a reverting resolver.
+        string memory textRecord =
+            _textRecordOf({resolver: resolver, dnsName: dnsName, hashedName: _namehash(ensNameParts)});
 
         // Return empty string if text record from ENS name doesn't match `projectId` and `chainId`.
         if (
@@ -213,6 +239,18 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
     //*********************************************************************//
     // -------------------------- internal views ------------------------- //
     //*********************************************************************//
+
+    /// @notice DNS-encodes ENS name parts with the trailing "eth", as the Universal Resolver expects.
+    /// @param ensNameParts The ENS name parts to encode, in reverse order.
+    /// @return dnsName The DNS-encoded name, or empty if a label is longer than 255 bytes.
+    function _dnsEncode(string[] memory ensNameParts) internal pure returns (bytes memory dnsName) {
+        for (uint256 i = ensNameParts.length; i > 0; i--) {
+            bytes memory label = bytes(ensNameParts[i - 1]);
+            if (label.length > 255) return "";
+            dnsName = abi.encodePacked(dnsName, uint8(label.length), label);
+        }
+        dnsName = abi.encodePacked(dnsName, uint8(3), "eth", uint8(0));
+    }
 
     /// @notice Formats ENS name parts into a handle.
     /// @param ensNameParts The ENS name parts to format into a handle.
@@ -231,15 +269,21 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
         }
     }
 
+    /// @notice The calldata prefix length added by the trusted forwarder.
+    /// @return The context suffix length.
+    function _contextSuffixLength() internal view override(Context, ERC2771Context) returns (uint256) {
+        return ERC2771Context._contextSuffixLength();
+    }
+
     /// @notice Returns the calldata, preferred to use over `msg.data`.
     /// @return The `msg.data` of this call.
-    function _msgData() internal view override returns (bytes calldata) {
+    function _msgData() internal view override(Context, ERC2771Context) returns (bytes calldata) {
         return ERC2771Context._msgData();
     }
 
     /// @notice Returns the sender, preferred to use over `msg.sender`.
     /// @return sender The sender address of this call.
-    function _msgSender() internal view override returns (address sender) {
+    function _msgSender() internal view override(Context, ERC2771Context) returns (address sender) {
         return ERC2771Context._msgSender();
     }
 
@@ -283,68 +327,79 @@ contract JBProjectHandles is IJBProjectHandles, ERC2771Context {
         }
     }
 
-    /// @notice Reads the handle text record from an ENS resolver, returning an empty string on resolver failure.
-    /// @param textResolver The ENS resolver to query.
-    /// @param hashedName The ENS namehash to query.
-    /// @return textRecord The resolver's text record, or empty if the call or ABI return data is invalid.
-    function _textRecordOf(address textResolver, bytes32 hashedName) internal view returns (string memory textRecord) {
-        // Resolver contracts are controlled by the ENS name owner, so use a low-level call instead of a typed
+    /// @notice Reads the handle text record through the Universal Resolver, returning an empty string on failure.
+    /// @param resolver The ENS Universal Resolver to query.
+    /// @param dnsName The DNS-encoded ENS name.
+    /// @param hashedName The ENS namehash of the same name.
+    /// @return textRecord The text record, or empty if the call or ABI return data is invalid.
+    function _textRecordOf(
+        address resolver,
+        bytes memory dnsName,
+        bytes32 hashedName
+    )
+        internal
+        view
+        returns (string memory textRecord)
+    {
+        // The answer comes from a name-owner-controlled resolver, so use a low-level call instead of a typed
         // `try/catch`. A typed return would still ABI-decode a successful-but-malformed response in this frame.
-        bytes memory callData = abi.encodeWithSelector(ITextResolver.text.selector, hashedName, TEXT_KEY);
+        bytes memory callData = abi.encodeCall(
+            IUniversalResolver.resolve, (dnsName, abi.encodeCall(ITextResolver.text, (hashedName, TEXT_KEY)))
+        );
 
-        // Copy at most the offset word, the length word, and `_MAX_TEXT_RECORD_LENGTH` string bytes from the response.
-        // A name-owner-controlled resolver could return an arbitrarily large response; copying it all before applying
-        // the cap would let the resolver drive this read's gas (memory expansion grows with return-data size). Bounding
-        // the copy at the call site keeps a hostile, oversized response from exhausting gas or reverting the lookup.
-        uint256 maxCopy = 64 + _MAX_TEXT_RECORD_LENGTH;
-
-        bool success;
-        uint256 returnSize;
-        uint256 offset;
+        // A `(bytes, address)` return wrapping one `string` is laid out as: bytes offset, resolver address, bytes
+        // length, string offset, string length, string data. Copy at most those five words plus
+        // `_MAX_TEXT_RECORD_LENGTH` string bytes. Copying an arbitrarily large response before applying the cap would
+        // let the resolver drive this read's gas (memory expansion grows with return-data size).
         uint256 length;
+        bool valid;
         bytes memory result;
 
-        // Forward only a bounded gas stipend. A standard `text` read is cheap, so this caps a hostile resolver's
-        // ability to burn this read's gas. `gas()` is forwarded only when it is already below the stipend (EIP-150
-        // would clamp it anyway), so a well-behaved resolver never sees less gas than it does today.
+        // Forward only a bounded gas stipend. `gas()` is forwarded only when it is already below the stipend (EIP-150
+        // would clamp it anyway), so a well-behaved resolver never sees less gas than it otherwise would.
         uint256 stipend = gasleft();
         if (stipend > _RESOLVER_GAS_LIMIT) stipend = _RESOLVER_GAS_LIMIT;
 
         assembly {
             // staticcall with a zero output region so the EVM does not auto-copy the full response into memory.
-            success := staticcall(stipend, textResolver, add(callData, 32), mload(callData), 0, 0)
+            let success := staticcall(stipend, resolver, add(callData, 32), mload(callData), 0, 0)
 
-            // The total size the resolver actually returned, even though only `maxCopy` bytes are copied below.
-            returnSize := returndatasize()
+            // The total size actually returned, even though only the capped prefix is copied below.
+            let returnSize := returndatasize()
 
-            // Allocate a scratch buffer and copy at most `maxCopy` bytes of the response into it.
+            // Allocate a scratch buffer and copy at most five words plus the capped string bytes into it.
             result := mload(0x40)
             let copySize := returnSize
-            if gt(copySize, maxCopy) { copySize := maxCopy }
+            if gt(copySize, add(160, _MAX_TEXT_RECORD_LENGTH)) { copySize := add(160, _MAX_TEXT_RECORD_LENGTH) }
             mstore(0x40, add(result, add(copySize, 32)))
             mstore(result, copySize)
             returndatacopy(add(result, 32), 0, copySize)
 
-            // First two return words: the offset to the string data and its byte length.
-            if iszero(lt(copySize, 64)) {
-                offset := mload(add(result, 32))
-                length := mload(add(result, 64))
+            // A standard return has the bytes at offset 64 and the wrapped string at offset 32. Cap the length, and
+            // require the bytes and the response to actually hold the string they claim so a truncated response
+            // soft-fails too. The cap prevents a name-owner-controlled resolver from returning a huge, valid ABI string
+            // that readers must copy before the later `chainId:projectId` equality check rejects it.
+            if and(success, iszero(lt(copySize, 160))) {
+                length := mload(add(result, 160))
+                valid := and(
+                    and(eq(mload(add(result, 32)), 64), eq(mload(add(result, 128)), 32)),
+                    and(
+                        iszero(gt(length, _MAX_TEXT_RECORD_LENGTH)),
+                        and(
+                            iszero(lt(mload(add(result, 96)), add(64, length))),
+                            iszero(lt(returnSize, add(160, length)))
+                        )
+                    )
+                )
             }
         }
 
-        // The ABI encoding for one dynamic `string` return needs at least an offset word and a length word.
-        if (!success || returnSize < 64) return "";
-
-        // A standard single-string return has offset 32. Cap the length, and require the resolver to have actually
-        // returned the bytes it claims (`returnSize >= 64 + length`) so a truncated response soft-fails too. The cap
-        // prevents a name-owner-controlled resolver from returning a huge, valid ABI string that readers must copy
-        // before the later `chainId:projectId` equality check rejects it.
-        if (offset != 32 || length > _MAX_TEXT_RECORD_LENGTH || returnSize < 64 + length) return "";
+        if (!valid) return "";
 
         bytes memory textBytes = bytes(textRecord = new string(length));
         for (uint256 i; i < length;) {
             // Copy the string bytes by hand from the bounded buffer; malformed resolver data soft-fails above.
-            textBytes[i] = result[64 + i];
+            textBytes[i] = result[160 + i];
             unchecked {
                 ++i;
             }

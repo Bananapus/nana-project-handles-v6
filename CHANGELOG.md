@@ -19,13 +19,15 @@ This is a V5-to-V6 migration changelog, not a package release log or commit hist
 
 - No V5 ABI exists to diff against. All project-handle ABI surface is new to V6.
 - New functions:
-  - `ENS_REGISTRY()`
+  - `ensResolver()`
+  - `setEnsResolver(IUniversalResolver)` (owner only)
   - `TEXT_KEY()`
   - `ensNamePartsOf(uint256,uint256,address)`
   - `handleOf(uint256,uint256,address)`
   - `setEnsNamePartsFor(uint256,uint256,string[])`
-- New event:
+- New events:
   - `SetEnsNameParts`
+  - `SetEnsResolver`
 - Migration-sensitive behavior:
   - `handleOf(...)` returns an empty string when the stored ENS name does not verify against the expected text record.
   - callers must provide ENS-normalized name parts; the contract rejects dots and ASCII control characters.

@@ -4,6 +4,8 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 
 import {JBProjectHandles} from "../../src/JBProjectHandles.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+import {MockUniversalResolver} from "../mock/MockUniversalResolver.sol";
 
 contract JBProjectHandlesUnicodeSpoofTest is Test {
     JBProjectHandles internal handles;
@@ -11,7 +13,8 @@ contract JBProjectHandlesUnicodeSpoofTest is Test {
     address internal constant SETTER = address(0xBEEF);
 
     function setUp() public {
-        handles = new JBProjectHandles(address(0));
+        handles =
+            new JBProjectHandles(address(0), address(this), IUniversalResolver(address(new MockUniversalResolver())));
     }
 
     /// @notice Unicode formatting characters (bidi overrides, zero-width joiners, BOM, etc.) are intentionally

@@ -7,9 +7,9 @@ Scope: the `JBProjectHandles` contract — a permissionless ENS handle registry 
 | Contract | `JBProjectHandles` (single contract, ~317 lines) |
 | Storage shape | `mapping(chainId => mapping(projectId => mapping(setter => string[] ensParts)))` |
 | Trust model | permissionless writes; verification is read-time and bidirectional (this contract ↔ ENS text record) |
-| Admin surface | **none** — no owner, no pause, no upgrade, no delete |
+| Admin surface | `Ownable` owner can only `setEnsResolver`; no pause, no upgrade, no delete |
 | Funds held | **none** |
-| Dependencies | ENS registry at `0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e`, `ITextResolver`, ERC-2771 trusted forwarder |
+| Dependencies | Owner-set ENS Universal Resolver (deployed with `0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe`), `ITextResolver`, ERC-2771 trusted forwarder |
 
 `JBProjectHandles` is a verifiable-claims registry, not a canonical ownership registry. The contract knows nothing about Juicebox project ownership — selecting which `setter` to trust is a client-side policy decision.
 
@@ -24,15 +24,15 @@ Scope: the `JBProjectHandles` contract — a permissionless ENS handle registry 
   - the empty string `""` in every other case.
 - The function is `view` and never mutates state, never reverts on missing/malformed ENS data, and never charges fees.
 - A returned non-empty string means: a setter publicly committed to those name parts onchain AND the ENS name owner committed (at read time) to pointing the `juicebox` text record back at the same `(chainId, projectId)`.
-- A returned empty string means **one** of: no stored parts under that `setter`; the ENS registry has no code on the current chain; the namehash has no resolver; the resolver call reverted or exceeded its `_RESOLVER_GAS_LIMIT` (100,000) gas stipend; the resolver returned malformed ABI data; the resolver claimed a text record longer than `_MAX_TEXT_RECORD_LENGTH` (256) bytes; or the resolver's text record does not equal the expected `chainId:projectId` string.
+- A returned empty string means **one** of: no stored parts under that `setter`; the ENS Universal Resolver has no code on the current chain; a label is longer than 255 bytes; the Universal Resolver call reverted (no resolver, resolver error, CCIP-read) or exceeded its `_RESOLVER_GAS_LIMIT` (300,000) gas stipend; the resolver returned malformed ABI data; the resolver claimed a text record longer than `_MAX_TEXT_RECORD_LENGTH` (256) bytes; or the resolver's text record does not equal the expected `chainId:projectId` string.
 - `ensNamePartsOf(chainId, projectId, setter)` returns the raw stored parts without verification. Clients should treat this as **unverified** — it shows what a setter claimed, not what ENS confirms.
 
 ## A.2 Protections against forged or hijacked handles
 
 - A read for `(chainId, projectId, setter=X)` can only return name parts that address `X` itself wrote. No other address can poison `X`'s slot. Setter slots are isolated by the `_msgSender()` storage key (`src/JBProjectHandles.sol:136`).
 - A malicious or broken ENS resolver can only **hide** an otherwise-resolvable handle (forcing `handleOf` to return `""`) — it cannot make `handleOf` return a resolver-chosen string or another setter's stored parts. The low-level staticcall to the resolver (`src/JBProjectHandles.sol:290-352`) soft-fails on failure, malformed ABI, or oversized response.
-- A name-owner-controlled resolver cannot grief readers with unbounded gas costs. The resolver call forwards only `_RESOLVER_GAS_LIMIT = 100_000` (`src/JBProjectHandles.sol:68, 315`) and copies at most `64 + _MAX_TEXT_RECORD_LENGTH` bytes of the response (`src/JBProjectHandles.sol:62, 299, 326`) — so neither the resolver's own execution nor its response size can drive the read's gas. `chainId:projectId` is always well under the byte cap.
-- Reads against chains without ENS deployed (`address(ENS_REGISTRY).code.length == 0`) return `""` instead of reverting (`src/JBProjectHandles.sol:191`). Multi-chain frontends will not break on non-mainnet calls.
+- A name-owner-controlled resolver cannot grief readers with unbounded gas costs. The Universal Resolver call forwards only `_RESOLVER_GAS_LIMIT = 300_000` and copies at most `160 + _MAX_TEXT_RECORD_LENGTH` bytes of the response — so neither the resolver's own execution nor its response size can drive the read's gas. `chainId:projectId` is always well under the byte cap.
+- Reads against chains without ENS deployed (`address(ensResolver).code.length == 0`) return `""` instead of reverting. Multi-chain frontends will not break on non-mainnet calls.
 
 ## A.3 What clients must do themselves (and why this contract cannot do it for them)
 
@@ -100,12 +100,12 @@ Scope: the `JBProjectHandles` contract — a permissionless ENS handle registry 
 ## C.4 `handleOf(uint256 chainId, uint256 projectId, address setter) view → string` — `src/JBProjectHandles.sol:171-211`
 
 - **Caller:** anyone.
-- **Effect:** loads stored parts; if empty, returns `""`. Else computes EIP-137 namehash via `_namehash`; resolves resolver via `ENS_REGISTRY.resolver`; pulls text record via `_textRecordOf`; if the record equals `"{chainId}:{projectId}"`, returns the formatted handle; otherwise returns `""`.
+- **Effect:** loads stored parts; if empty, returns `""`. Else computes EIP-137 namehash via `_namehash`; DNS-encodes the name via `_dnsEncode`; pulls the text record through the ENS Universal Resolver via `_textRecordOf`; if the record equals `"{chainId}:{projectId}"`, returns the formatted handle; otherwise returns `""`.
 - **Invariants:**
   - `view` — no state mutation, no events
   - never reverts on a missing/malformed ENS state path; soft-fails to `""`
   - the returned handle, when non-empty, has been validated against the live ENS text record at the block of the call
-  - returns `""` for chains without ENS deployed (`code.length == 0` check at `:191`)
+  - returns `""` for chains without ENS deployed (`ensResolver` has no code)
 - **Cannot:** mutate state; emit; verify project ownership; verify Unicode normalization of the stored labels (clients must do this).
 
 ## C.5 Internal helpers (no external surface)
@@ -113,7 +113,8 @@ Scope: the `JBProjectHandles` contract — a permissionless ENS handle registry 
 - **`_formatHandle(parts) pure → string`** — reverses parts and joins with `"."` (e.g. `["jbx","dao","foo"] → "foo.dao.jbx"`). Used by both write-emit and read-verify, so the visible handle string is deterministic from storage (`src/JBProjectHandles.sol:220-232`).
 - **`_namehash(parts) pure → bytes32`** — EIP-137 namehash with an implicit trailing `"eth"` suffix label (`src/JBProjectHandles.sol:250-271`). Iterates the formatted handle right-to-left at dot boundaries.
 - **`_slice(input, start, end) pure → bytes`** — pure substring (`src/JBProjectHandles.sol:278-284`).
-- **`_textRecordOf(textResolver, hashedName) view → string`** — bounded low-level staticcall to `ITextResolver.text`: forwards only `_RESOLVER_GAS_LIMIT` gas, copies at most `64 + _MAX_TEXT_RECORD_LENGTH` bytes of the response, and rejects failed calls, non-standard ABI offset (`!= 32`), a claimed length over `_MAX_TEXT_RECORD_LENGTH`, or a response shorter than the claimed length; soft-fails to `""` in all failure paths (`src/JBProjectHandles.sol:290-352`).
+- **`_dnsEncode(parts) pure → bytes`** — DNS wire-format name with the trailing `eth`, or empty if a label exceeds 255 bytes.
+- **`_textRecordOf(resolver, dnsName, hashedName) view → string`** — bounded low-level staticcall to `IUniversalResolver.resolve(dnsName, text(hashedName, "juicebox"))`: forwards only `_RESOLVER_GAS_LIMIT` gas, copies at most `160 + _MAX_TEXT_RECORD_LENGTH` bytes of the response, and rejects failed calls, non-standard ABI offsets (bytes `!= 64`, string `!= 32`), a claimed length over `_MAX_TEXT_RECORD_LENGTH`, or bytes/response shorter than the claimed length; soft-fails to `""` in all failure paths.
 - **`_msgSender() / _msgData()`** — ERC-2771 forwarder-aware overrides (`src/JBProjectHandles.sol:236-244`). Determines the storage-key identity for writes.
 
 ---
@@ -128,7 +129,7 @@ Scope: the `JBProjectHandles` contract — a permissionless ENS handle registry 
 
 4. **Soft-fail everywhere on the read path.** Every ENS-side failure mode (no registry on this chain, no resolver, resolver reverts, resolver exceeds its gas stipend, ABI-malformed return, oversized return, wrong text record) collapses to `handleOf == ""`. Reads cannot revert under hostile resolver behavior.
 
-5. **Resolver gas-griefing is bounded.** A name-owner-controlled resolver controls both how much gas it burns and how much data it returns. The read forwards only `_RESOLVER_GAS_LIMIT = 100_000` gas to the resolver (`src/JBProjectHandles.sol:68, 315`) and copies at most `64 + _MAX_TEXT_RECORD_LENGTH` bytes of the response before the equality check (`src/JBProjectHandles.sol:62, 299, 326`). Neither the resolver's execution nor its return-data size can drive `handleOf` gas, so an oversized or expensive response soft-fails to `""` instead of running the read out of gas.
+5. **Resolver gas-griefing is bounded.** A name-owner-controlled resolver controls both how much gas it burns and how much data it returns. The read forwards only `_RESOLVER_GAS_LIMIT = 300_000` gas to the Universal Resolver (which reaches the resolver) and copies at most `160 + _MAX_TEXT_RECORD_LENGTH` bytes of the response before the equality check. Neither the resolver's execution nor its return-data size can drive `handleOf` gas, so an oversized or expensive response soft-fails to `""` instead of running the read out of gas.
 
 6. **Label validation is a real safety boundary, not cosmetic.** Dot rejection is what makes the namehash labeling unambiguous. Control-character / DEL rejection forecloses some non-printing-character spoofing. `"eth"` rejection forecloses the `foo.eth.eth` ambiguity. Weakening any of these without re-deriving the namehash assumptions is a breaking change (per ARCHITECTURE.md §"Safe Change Guide").
 
@@ -146,7 +147,7 @@ Scope: the `JBProjectHandles` contract — a permissionless ENS handle registry 
 
 These are **not** third-party attack vectors but are powers held outside the contract's protocol surface:
 
-- **No contract-level admin exists.** There is no owner, no pause, no upgrade, no curation surface. `ADMINISTRATION.md` documents the deliberately-flat control model.
+- **One admin power.** The owner can only repoint the ENS Universal Resolver (`setEnsResolver`). There is no pause, no upgrade, no curation surface. `ADMINISTRATION.md` documents the control model.
 - **ERC-2771 trusted forwarder.** Constructor-immutable. A compromised forwarder can spoof one sender per submitted meta-tx and write into that sender's setter slot. It cannot read or write across other setters' slots. Mitigation lives at the forwarder layer, outside this repo.
 - **ENS registry contract** at `0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e` is trusted to return the correct resolver for a given namehash. ENS DAO-level governance changes to that registry are upstream concerns.
 - **ENS resolver per name.** The owner of each ENS name controls its resolver. They can break their own `handleOf` reads at any time by changing or revoking the `juicebox` text record. They cannot break someone else's handle or another setter's slot.
@@ -165,7 +166,7 @@ These are **not** third-party attack vectors but are powers held outside the con
 - `handleOf` read flow + soft-fail branches: `src/JBProjectHandles.sol:171-211`
 - ENS-not-deployed soft-fail: `src/JBProjectHandles.sol:191`
 - Text-record byte cap (`_MAX_TEXT_RECORD_LENGTH = 256`): `src/JBProjectHandles.sol:62, 299, 326`
-- Resolver gas stipend (`_RESOLVER_GAS_LIMIT = 100_000`): `src/JBProjectHandles.sol:68, 315`
+- Resolver gas stipend: `_RESOLVER_GAS_LIMIT = 300_000` in `src/JBProjectHandles.sol`
 - Bounded low-level resolver staticcall with ABI hardening: `src/JBProjectHandles.sol:290-352`
 - EIP-137 namehash with implicit `"eth"` suffix: `src/JBProjectHandles.sol:250-271`
 - Event for indexer reconstruction: `src/JBProjectHandles.sol:138-140` and `src/interfaces/IJBProjectHandles.sol:19-21`

@@ -18,7 +18,7 @@ This file focuses on the ENS-dependency, setter-selection, and verification-mode
 
 ## 1. Trust assumptions
 
-- **ENS registry.** `handleOf` trusts the canonical ENS registry to return the correct resolver.
+- **ENS Universal Resolver and its owner.** `handleOf` reads through the owner-set ENS Universal Resolver, which resolves ENSv1, ENSv2 and ENSIP-10 wildcard names. The owner can repoint it with `setEnsResolver`; a wrong address can hide every handle or vouch for any text record.
 - **Resolver behavior.** `handleOf` trusts the resolver's `text(namehash, "juicebox")` response.
 - **Trusted forwarder.** Writes are keyed by `_msgSender()` through `ERC2771Context`. A compromised forwarder can write into another account's setter slot.
 
@@ -28,7 +28,7 @@ This file focuses on the ENS-dependency, setter-selection, and verification-mode
 - **Setter trust is external.** The contract does not know which setter is official.
 - **No delete path.** A setter cannot clear its record back to true onchain null state. It can only overwrite with different non-empty labels.
 - **ENS label normalization is offchain.** The contract rejects dots, empty labels, control characters, and `"eth"` as a name part, but it does not normalize case or Unicode.
-- **ENS failures resolve to empty after resolver lookup.** `handleOf` treats the canonical ENS registry as trusted. It returns `""` when the ENS registry has no code (e.g. on chains without ENS), when no resolver exists, or when the resolver's `text()` call reverts or returns malformed ABI data. The resolver read is also bounded so a name-owner-controlled resolver cannot grief readers: the call forwards only a 100,000-gas stipend and copies at most 256 text-record bytes from the response, far above the expected `chainId:projectId` value. An overlong or expensive resolver response therefore soft-fails to `""` instead of forcing unbounded onchain copies or running the read out of gas. A malicious or broken ENS resolver can hide an otherwise stored handle, but it cannot forge verification or corrupt another setter's record.
+- **ENS failures resolve to empty after resolver lookup.** `handleOf` treats the owner-set ENS Universal Resolver as trusted. It returns `""` when it has no code (e.g. on chains without ENS), when the name has no resolver or a label is longer than 255 bytes, or when the `resolve` call reverts (including CCIP-read `OffchainLookup`) or returns malformed ABI data. The read is also bounded so a name-owner-controlled resolver cannot grief readers: the call forwards only a 300,000-gas stipend and copies at most 256 text-record bytes from the response, far above the expected `chainId:projectId` value. An overlong or expensive resolver response therefore soft-fails to `""` instead of forcing unbounded onchain copies or running the read out of gas. A malicious or broken ENS resolver can hide an otherwise stored handle, but it cannot forge verification or corrupt another setter's record.
 - **Cross-chain semantics are social, not enforced.** `chainId` is only part of the lookup key and expected text-record value.
 
 ## 3. Integration risks

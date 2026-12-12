@@ -8,6 +8,8 @@ import {ITextResolver} from "@ensdomains/ens-contracts/contracts/resolvers/profi
 import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 
 import {JBProjectHandles} from "../src/JBProjectHandles.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+import {MockUniversalResolver} from "./mock/MockUniversalResolver.sol";
 
 ENS constant ENS_REGISTRY = ENS(0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e);
 
@@ -52,7 +54,8 @@ contract HostileResolverReturndataTest is Test {
 
     function setUp() public {
         vm.etch(address(ENS_REGISTRY), "0x69");
-        handles = new JBProjectHandles(address(0));
+        handles =
+            new JBProjectHandles(address(0), address(this), IUniversalResolver(address(new MockUniversalResolver())));
     }
 
     /// @notice A hostile resolver returning megabytes of return data must not be able to drive `handleOf` gas. The
