@@ -25,7 +25,7 @@
 
 ## Trust boundaries
 
-- The repo trusts ENS registry and resolver reads.
+- The repo trusts the owner-set ENS Universal Resolver and the resolver it reaches. The owner can repoint it with `setEnsResolver`.
 - It does not verify project ownership itself; clients choose which `setter` is authoritative.
 - It does not manage ENS names or other project metadata.
 
@@ -47,7 +47,7 @@ client
   -> calls handleOf(chainId, projectId, setter)
   -> contract loads stored name parts
   -> computes the ENS namehash
-  -> queries ENS text record "juicebox"
+  -> queries ENS text record "juicebox" through the owner-set ENS Universal Resolver
   -> returns the formatted handle if the record matches chainId:projectId
 ```
 

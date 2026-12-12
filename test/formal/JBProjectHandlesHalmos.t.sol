@@ -4,14 +4,20 @@ pragma solidity 0.8.28;
 import {ITextResolver} from "@ensdomains/ens-contracts/contracts/resolvers/profiles/ITextResolver.sol";
 
 import {JBProjectHandles} from "../../src/JBProjectHandles.sol";
+import {PassthroughUniversalResolver} from "../mock/MockUniversalResolver.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
 
 /// @notice Exposes ProjectHandles' internal ENS text-record decoder without touching production code.
 contract JBProjectHandlesHarness is JBProjectHandles {
-    constructor() JBProjectHandles(address(0)) {}
+    constructor() JBProjectHandles(address(0), address(this), IUniversalResolver(address(0))) {}
 
     /// @notice Reads a resolver text record through the same low-level parser used by `handleOf`.
+    PassthroughUniversalResolver internal immutable _PASSTHROUGH = new PassthroughUniversalResolver();
+
     function textRecordOf(address textResolver, bytes32 hashedName) external view returns (string memory) {
-        return _textRecordOf({textResolver: textResolver, hashedName: hashedName});
+        return _textRecordOf({
+            resolver: address(_PASSTHROUGH), dnsName: abi.encodePacked(textResolver), hashedName: hashedName
+        });
     }
 }
 

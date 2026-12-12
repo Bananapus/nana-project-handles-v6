@@ -4,6 +4,8 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 
 import {JBProjectHandles} from "../src/JBProjectHandles.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+import {MockUniversalResolver} from "./mock/MockUniversalResolver.sol";
 
 /// @notice Tests for control character validation in setEnsNamePartsFor.
 contract TestControlCharValidation is Test {
@@ -12,7 +14,8 @@ contract TestControlCharValidation is Test {
     address internal constant SETTER = address(0xBEEF);
 
     function setUp() public {
-        handles = new JBProjectHandles(address(0));
+        handles =
+            new JBProjectHandles(address(0), address(this), IUniversalResolver(address(new MockUniversalResolver())));
     }
 
     // ---------------------------------------------------------------

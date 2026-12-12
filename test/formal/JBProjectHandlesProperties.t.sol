@@ -4,13 +4,14 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 
 import {JBProjectHandles} from "../../src/JBProjectHandles.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
 
 /// @notice Exposes ProjectHandles' pure internal name-encoding helpers without touching production code.
 /// @dev These functions (`_formatHandle`, `_namehash`, `_slice`) are the load-bearing string/hash machinery: a single
 /// off-by-one in any of them silently points every verified handle at the wrong ENS node. The harness re-exposes them
 /// verbatim so the properties below check the production code path, not a copy.
 contract JBProjectHandlesPureHarness is JBProjectHandles {
-    constructor() JBProjectHandles(address(0)) {}
+    constructor() JBProjectHandles(address(0), address(this), IUniversalResolver(address(0))) {}
 
     function formatHandle(string[] memory parts) external pure returns (string memory) {
         return _formatHandle(parts);

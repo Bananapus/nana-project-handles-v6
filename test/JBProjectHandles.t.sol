@@ -9,6 +9,10 @@ import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
 import {JBProjects} from "@bananapus/core-v6/src/JBProjects.sol";
 
 import {JBProjectHandles} from "../src/JBProjectHandles.sol";
+import {IJBProjectHandles} from "../src/interfaces/IJBProjectHandles.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+import {MockUniversalResolver} from "./mock/MockUniversalResolver.sol";
 
 ENS constant ENS_REGISTRY = ENS(0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e);
 
@@ -31,7 +35,8 @@ contract JBProjectHandlesTest is Test {
         vm.label(address(ENS_REGISTRY), "ensRegistry");
 
         jbProjects = new JBProjects(address(69), address(69), address(0));
-        projectHandle = new JBProjectHandles(address(0x0));
+        projectHandle =
+            new JBProjectHandles(address(0), address(this), IUniversalResolver(address(new MockUniversalResolver())));
     }
 
     //*********************************************************************//
@@ -512,7 +517,9 @@ contract JBProjectHandlesTest is Test {
     /// @notice Meta-transaction via trusted forwarder sets parts under the forwarded sender.
     function test_erc2771_metaTransactionSetsPartsUnderForwardedSender() public {
         address trustedForwarder = address(0x1234);
-        JBProjectHandles erc2771Handle = new JBProjectHandles(trustedForwarder);
+        JBProjectHandles erc2771Handle = new JBProjectHandles(
+            trustedForwarder, address(this), IUniversalResolver(address(new MockUniversalResolver()))
+        );
 
         uint256 projectId = jbProjects.createFor(projectOwner);
         uint256 chainId = 1;
@@ -539,7 +546,9 @@ contract JBProjectHandlesTest is Test {
     /// @notice Non-forwarder call stores parts under msg.sender, not appended address.
     function test_erc2771_nonForwarderCallStoresUnderMsgSender() public {
         address trustedForwarder = address(0x1234);
-        JBProjectHandles erc2771Handle = new JBProjectHandles(trustedForwarder);
+        JBProjectHandles erc2771Handle = new JBProjectHandles(
+            trustedForwarder, address(this), IUniversalResolver(address(new MockUniversalResolver()))
+        );
 
         uint256 projectId = jbProjects.createFor(projectOwner);
         uint256 chainId = 1;
@@ -563,8 +572,8 @@ contract JBProjectHandlesTest is Test {
         assertEq(keccak256(bytes(projectHandle.TEXT_KEY())), keccak256(bytes("juicebox")));
     }
 
-    function test_constants_ensRegistryAddress() public view {
-        assertEq(address(projectHandle.ENS_REGISTRY()), 0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e);
+    function test_constants_ownerIsDeployer() public view {
+        assertEq(projectHandle.owner(), address(this));
     }
 
     //*********************************************************************//
@@ -608,16 +617,11 @@ contract JBProjectHandlesTest is Test {
     }
 
     //*********************************************************************//
-    // ----------- R-1: ENS registry absent on non-ENS chains ----------- //
+    // ----------- R-1: Universal Resolver absent or replaced ------------ //
     //*********************************************************************//
 
-    /// @notice handleOf returns empty when ENS_REGISTRY has no code (empty address on non-ENS chain).
-    function test_handleOf_returnsEmptyWhenEnsRegistryHasNoCode() public {
-        // Deploy a fresh handles contract (without vm.etch on the ENS registry address).
-        JBProjectHandles freshHandles = new JBProjectHandles(address(0));
-
-        // We need to set parts directly. The ENS registry address has code from setUp's vm.etch,
-        // so we clear it to simulate a chain without ENS.
+    /// @notice handleOf returns empty when the Universal Resolver has no code (unset, or a chain without ENS).
+    function test_handleOf_returnsEmptyWhenEnsResolverHasNoCode() public {
         uint256 projectId = jbProjects.createFor(projectOwner);
         uint256 chainId = 1;
 
@@ -625,16 +629,90 @@ contract JBProjectHandlesTest is Test {
         nameParts[0] = "alice";
 
         vm.prank(projectOwner);
-        freshHandles.setEnsNamePartsFor(chainId, projectId, nameParts);
+        projectHandle.setEnsNamePartsFor(chainId, projectId, nameParts);
 
-        // Remove ENS registry code to simulate a chain without ENS.
-        vm.etch(address(ENS_REGISTRY), "");
+        projectHandle.setEnsResolver(IUniversalResolver(address(0)));
 
         // Should return empty string, not revert.
-        assertEq(freshHandles.handleOf(chainId, projectId, projectOwner), "");
+        assertEq(projectHandle.handleOf(chainId, projectId, projectOwner), "");
+    }
 
-        // Restore ENS registry code for other tests.
-        vm.etch(address(ENS_REGISTRY), "0x69");
+    /// @notice The owner can point the contract at a new Universal Resolver, and reads follow it.
+    function test_setEnsResolver_ownerSwitchesResolver() public {
+        uint256 projectId = jbProjects.createFor(projectOwner);
+        uint256 chainId = 1;
+
+        // foo.dao.jbx.eth, stored in reverse order.
+        string[] memory nameParts = new string[](3);
+        nameParts[0] = "jbx";
+        nameParts[1] = "dao";
+        nameParts[2] = "foo";
+
+        vm.prank(projectOwner);
+        projectHandle.setEnsNamePartsFor(chainId, projectId, nameParts);
+
+        IUniversalResolver newResolver = IUniversalResolver(address(0xE45));
+        vm.etch(address(newResolver), "0x69");
+
+        vm.expectEmit(true, true, true, true);
+        emit IJBProjectHandles.SetEnsResolver(newResolver, address(this));
+        projectHandle.setEnsResolver(newResolver);
+        assertEq(address(projectHandle.ensResolver()), address(newResolver));
+
+        // Pin the exact Universal Resolver calldata, including the DNS-encoded name.
+        bytes memory dnsName =
+            abi.encodePacked(uint8(3), "foo", uint8(3), "dao", uint8(3), "jbx", uint8(3), "eth", uint8(0));
+        bytes memory textCall = abi.encodeCall(ITextResolver.text, (_namehash(nameParts), "juicebox"));
+        vm.mockCall({
+            callee: address(newResolver),
+            data: abi.encodeCall(IUniversalResolver.resolve, (dnsName, textCall)),
+            returnData: abi.encode(
+                abi.encode(string.concat("1:", Strings.toString(projectId))), address(ensTextResolver)
+            )
+        });
+
+        assertEq(projectHandle.handleOf(chainId, projectId, projectOwner), "foo.dao.jbx");
+    }
+
+    /// @notice Through the trusted forwarder, the forwarded owner can change the resolver and nobody else can.
+    function test_setEnsResolver_throughForwarder() public {
+        address trustedForwarder = address(0x1234);
+        JBProjectHandles forwarded =
+            new JBProjectHandles(trustedForwarder, projectOwner, IUniversalResolver(address(0)));
+        bytes memory callData = abi.encodeCall(JBProjectHandles.setEnsResolver, (IUniversalResolver(address(0xE45))));
+
+        vm.prank(trustedForwarder);
+        (bool success,) = address(forwarded).call(abi.encodePacked(callData, otherUser));
+        assertFalse(success, "forwarded non-owner must not set the resolver");
+
+        vm.prank(trustedForwarder);
+        (success,) = address(forwarded).call(abi.encodePacked(callData, projectOwner));
+        assertTrue(success, "forwarded owner should set the resolver");
+        assertEq(address(forwarded.ensResolver()), address(0xE45));
+    }
+
+    /// @notice Only the owner can change the Universal Resolver.
+    function test_setEnsResolver_revertsForNonOwner() public {
+        vm.prank(otherUser);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, otherUser));
+        projectHandle.setEnsResolver(IUniversalResolver(address(0xE45)));
+    }
+
+    /// @notice A label longer than 255 bytes cannot be DNS-encoded, so it reads as unverified.
+    function test_handleOf_returnsEmptyForOversizedLabel() public {
+        uint256 projectId = jbProjects.createFor(projectOwner);
+
+        string[] memory nameParts = new string[](1);
+        nameParts[0] = string(new bytes(256));
+        bytes memory label = bytes(nameParts[0]);
+        for (uint256 i; i < label.length; i++) {
+            label[i] = "a";
+        }
+
+        vm.prank(projectOwner);
+        projectHandle.setEnsNamePartsFor(1, projectId, nameParts);
+
+        assertEq(projectHandle.handleOf(1, projectId, projectOwner), "");
     }
 
     //*********************************************************************//

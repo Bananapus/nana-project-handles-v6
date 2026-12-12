@@ -55,14 +55,14 @@ This repo stores ENS name parts for a project and verifies them against the ENS 
 **Preconditions**
 
 - the client knows which `setter` it considers authoritative
-- the ENS registry and resolver are reachable on Ethereum mainnet
+- the ENS Universal Resolver and the name's resolver are reachable on Ethereum mainnet
 
 **Main Flow**
 
 1. Call `handleOf(chainId, projectId, setter)`.
 2. The contract loads stored name parts for that key.
-3. It computes the EIP-137 namehash and queries the ENS resolver.
-4. It reads the resolver's `juicebox` text record.
+3. It computes the EIP-137 namehash and DNS-encodes the name.
+4. It reads the `juicebox` text record through the ENS Universal Resolver, which covers ENSv1, ENSv2 and wildcard names.
 5. If the record matches `chainId:projectId`, it returns the formatted handle. Otherwise it returns `""`.
 
 **Failure Modes**
@@ -107,7 +107,7 @@ This repo stores ENS name parts for a project and verifies them against the ENS 
 
 ## Trust boundaries
 
-- this repo trusts ENS registry and resolver state at read time
+- this repo trusts the owner-set ENS Universal Resolver and resolver state at read time
 - clients still choose which `setter` they treat as canonical
 - project ownership still comes from core, not from this repo
 

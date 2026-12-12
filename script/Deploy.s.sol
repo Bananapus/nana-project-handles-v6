@@ -5,10 +5,15 @@ import {Sphinx} from "@sphinx-labs/contracts/contracts/foundry/SphinxPlugin.sol"
 import {Script} from "forge-std/Script.sol";
 
 import {CoreDeploymentLib, CoreDeployment} from "@bananapus/core-v6/script/helpers/CoreDeploymentLib.sol";
+import {IUniversalResolver} from "@ensdomains/ens-contracts/contracts/universalResolver/IUniversalResolver.sol";
+
 import {JBProjectHandles} from "../src/JBProjectHandles.sol";
 
 contract Deploy is Script, Sphinx {
     bytes32 constant PROJECT_HANDLES_SALT = "_JBProjectHandlesV6_";
+
+    /// @notice The ENS Universal Resolver proxy, the same address on Ethereum mainnet and Sepolia.
+    IUniversalResolver constant ENS_UNIVERSAL_RESOLVER = IUniversalResolver(0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe);
 
     /// @notice The deployment of the core contracts for the chain we are deploying to.
     CoreDeployment core;
@@ -33,9 +38,11 @@ contract Deploy is Script, Sphinx {
         if (!_isDeployed({
                 salt: PROJECT_HANDLES_SALT,
                 creationCode: type(JBProjectHandles).creationCode,
-                arguments: abi.encode(core.trustedForwarder)
+                arguments: abi.encode(core.trustedForwarder, safeAddress(), ENS_UNIVERSAL_RESOLVER)
             })) {
-            new JBProjectHandles{salt: PROJECT_HANDLES_SALT}(core.trustedForwarder);
+            new JBProjectHandles{salt: PROJECT_HANDLES_SALT}({
+                trustedForwarder: core.trustedForwarder, owner: safeAddress(), resolver: ENS_UNIVERSAL_RESOLVER
+            });
         }
     }
 
